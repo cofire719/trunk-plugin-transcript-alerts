@@ -25,6 +25,7 @@ Open the plugin's settings and add a rule:
 - **Address.** For ntfy, the full topic address, such as `https://ntfy.sh/your-long-random-topic`. For the others, the webhook address. Typed into the settings page only. Anyone with an ntfy topic name can read it, so use a long random one.
 - **Discord role to ping** (Discord only, optional). The ID of a role to ping on each alert, such as your fire-page role. See below.
 - **Webhook header name and value** (Other webhook only, optional). A header to send with each alert, for a webhook that needs a key, such as `X-Api-Key` and the key, or `Authorization` and `Bearer ` and a token. Set both or neither. The name is letters, digits and dashes only.
+- **Webhook body template** (Other webhook only, optional). Your own JSON body, in place of the standard one. See below.
 - **Send test alert** sends one message so you can see it arrive.
 
 You can add several rules, each with its own words, talkgroups and destination. For example, fire words from the fire talkgroups to one phone, and medical words from the EMS talkgroups to another.
@@ -43,6 +44,42 @@ A Discord rule can ping a role, so everyone with it gets a notification. Set **D
 The alert then starts with the role's mention. Only that role is pinged: the plugin sends `allowed_mentions` naming just that role, so `@everyone` and `@here` can never ping anyone, whatever the transcript says. If the ping shows up as plain text and notifies nobody, check that the ID is for a role in the same server as the webhook's channel. Leave the setting empty for no ping, and it is ignored on ntfy, Slack and webhook rules.
 
 The ID is not a secret (anyone in your server can copy it), so it is shown in the settings and is not hidden like the address. It is never written to the log.
+
+## Your own webhook body
+
+An Other webhook rule sends this JSON by default:
+
+```json
+{"title": "...", "message": "...", "rule": "...", "system": "...", "talkgroup": 1001, "time": 1766300000, "transmission_id": "..."}
+```
+
+If your webhook wants other names or another shape, write your own in **Webhook body template**, with these filled in from each alert:
+
+| Placeholder | What it is |
+|---|---|
+| `{title}` | The talkgroup's name and number |
+| `{message}` | The transcript, then what it matched |
+| `{transcript}` | The transcript alone |
+| `{matched}` | The words it matched, comma separated |
+| `{rule}` | The rule's name |
+| `{system}` | The system's short name |
+| `{talkgroup}` | The talkgroup number |
+| `{talkgroup_tag}` | The talkgroup's name, when known |
+| `{time}` | Unix seconds, when the transcript was made |
+| `{transmission_id}` | The call's id, unique per call (empty in a test alert) |
+
+For example:
+
+```json
+{
+  "source": "radio",
+  "id": "{transmission_id}-{rule}",
+  "text": "{transcript}",
+  "talkgroup": {talkgroup}
+}
+```
+
+Put quotes around the text ones. `{talkgroup}` and `{time}` are numbers and can go without. Text is escaped as it is put in, so whatever was said can't break the JSON. The plugin tries the template when it starts and on **Send test alert**, and refuses it, with a message, if it names a placeholder that isn't in the list or isn't valid JSON once filled in. Leave it empty for the standard body.
 
 ## ntfy in two minutes
 

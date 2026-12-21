@@ -32,6 +32,9 @@ pub struct Dest {
     pub header_name: String,
     /// Its value, such as an API key: a secret, like the address.
     pub header_value: String,
+    /// Webhook (JSON): the body to send in place of the standard one, with placeholders
+    /// (see [`fill`]). Empty for the standard body. Ignored by the others.
+    pub template: String,
 }
 
 /// A Discord role ID is a number (up to 20 digits). Nothing else may get into the message,
@@ -66,6 +69,9 @@ impl Dest {
             if self.header_name.is_empty() != self.header_value.is_empty() {
                 return Err("set both the header name and its value, or neither".to_string());
             }
+            if !self.template.is_empty() {
+                fill(&self.template, &sample_alert())?;
+            }
         }
         Ok(())
     }
@@ -82,6 +88,93 @@ pub struct Alert {
     pub time: i64,
     /// The call's id on this recorder (unique per call). Empty for a test alert.
     pub transmission_id: String,
+    /// The transcript alone, and the words it matched (comma separated), for a body template.
+    pub transcript: String,
+    pub matched: String,
+    /// The talkgroup's name, when known.
+    pub talkgroup_tag: String,
+}
+
+/// The names a body template can use, each in braces: `{transcript}`.
+pub const PLACEHOLDERS: [&str; 10] = [
+    "title",
+    "message",
+    "transcript",
+    "matched",
+    "rule",
+    "system",
+    "talkgroup",
+    "talkgroup_tag",
+    "time",
+    "transmission_id",
+];
+
+fn value_of(name: &str, a: &Alert) -> Option<String> {
+    Some(match name {
+        "title" => a.title.clone(),
+        "message" => cut(&a.body, 3000),
+        "transcript" => cut(&a.transcript, 3000),
+        "matched" => a.matched.clone(),
+        "rule" => a.rule.clone(),
+        "system" => a.system.clone(),
+        "talkgroup" => a.talkgroup.to_string(),
+        "talkgroup_tag" => a.talkgroup_tag.clone(),
+        "time" => a.time.to_string(),
+        "transmission_id" => a.transmission_id.clone(),
+        _ => return None,
+    })
+}
+
+/// A body template with each `{name}` filled in from the alert. Every value is JSON-escaped,
+/// so text can't break out of the quotes the template puts around it (`"{transcript}"`);
+/// `{talkgroup}` and `{time}` are numbers and can go without quotes. A `{` that isn't a name
+/// and `}` is left as it is, so the template's own JSON braces are fine. An unknown name is
+/// an error, so a typo is caught before anything is sent.
+pub fn fill(template: &str, a: &Alert) -> Result<String, String> {
+    let mut out = String::with_capacity(template.len() + a.body.len());
+    let mut rest = template;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let n = after
+            .bytes()
+            .take_while(|b| b.is_ascii_lowercase() || *b == b'_')
+            .count();
+        if n > 0 && after[n..].starts_with('}') {
+            let name = &after[..n];
+            let value = value_of(name, a).ok_or_else(|| {
+                format!(
+                    "the body template has an unknown placeholder {{{name}}}; it can use {}",
+                    PLACEHOLDERS.map(|p| format!("{{{p}}}")).join(", ")
+                )
+            })?;
+            out.push_str(&json_escape(&value));
+            rest = &after[n + 1..];
+        } else {
+            out.push('{');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// An alert with every field filled in, to try a body template on before anything is sent.
+/// Its text values are not numbers, so a text placeholder left without quotes shows up as
+/// JSON that doesn't parse.
+pub fn sample_alert() -> Alert {
+    Alert {
+        title: "Fire Dispatch (1001)".into(),
+        body: "Engine 4, \"working fire\" at 12 Main Street\n\nmatched: working fire - Fire".into(),
+        rule: "Fire".into(),
+        system: "county".into(),
+        talkgroup: 1001,
+        time: 1_766_300_000,
+        transmission_id: "1001-1766299990".into(),
+        transcript: "Engine 4, \"working fire\" at 12 Main Street".into(),
+        matched: "working fire".into(),
+        talkgroup_tag: "Fire Dispatch".into(),
+    }
 }
 
 /// Escape for a JSON string (the part between the quotes).
@@ -227,16 +320,21 @@ pub fn curl_config(d: &Dest, a: &Alert) -> String {
                     cfg_quote(&header_safe(&d.header_value))
                 ));
             }
-            let j = format!(
-                "{{\"title\":\"{}\",\"message\":\"{}\",\"rule\":\"{}\",\"system\":\"{}\",\"talkgroup\":{},\"time\":{},\"transmission_id\":\"{}\"}}",
-                json_escape(&a.title),
-                json_escape(&cut(&a.body, 3000)),
-                json_escape(&a.rule),
-                json_escape(&a.system),
-                a.talkgroup,
-                a.time,
-                json_escape(&a.transmission_id)
-            );
+            let j = if !d.template.is_empty() {
+                // check() has already refused a template with an unknown name.
+                fill(&d.template, a).unwrap_or_default()
+            } else {
+                format!(
+                    "{{\"title\":\"{}\",\"message\":\"{}\",\"rule\":\"{}\",\"system\":\"{}\",\"talkgroup\":{},\"time\":{},\"transmission_id\":\"{}\"}}",
+                    json_escape(&a.title),
+                    json_escape(&cut(&a.body, 3000)),
+                    json_escape(&a.rule),
+                    json_escape(&a.system),
+                    a.talkgroup,
+                    a.time,
+                    json_escape(&a.transmission_id)
+                )
+            };
             c.push_str(&format!("data-binary = \"{}\"\n", cfg_quote(&j)));
         }
     }
@@ -376,6 +474,9 @@ mod tests {
             talkgroup: 4364,
             time: 1_766_300_000,
             transmission_id: "4364-1766299990".into(),
+            transcript: "Pueblo West fire, at 960 East Saxony Drive, \"chest pain\"".into(),
+            matched: "chest pain".into(),
+            talkgroup_tag: "Pueblo West FD Disp".into(),
         }
     }
 
@@ -388,7 +489,14 @@ mod tests {
             role: String::new(),
             header_name: String::new(),
             header_value: String::new(),
+            template: String::new(),
         }
+    }
+
+    fn json_with_template(url: &str, template: &str) -> Dest {
+        let mut d = dest(Kind::Json, url);
+        d.template = template.into();
+        d
     }
 
     fn json_with_header(url: &str, name: &str, value: &str) -> Dest {
@@ -630,6 +738,99 @@ mod tests {
     }
 
     #[test]
+    fn template_fills_each_placeholder() {
+        let a = alert();
+        let cases = [
+            ("title", "Pueblo West FD Disp (4364)"),
+            (
+                "message",
+                r#"Pueblo West fire, at 960 East Saxony Drive, \"chest pain\"\nmatched: chest pain"#,
+            ),
+            (
+                "transcript",
+                r#"Pueblo West fire, at 960 East Saxony Drive, \"chest pain\""#,
+            ),
+            ("matched", "chest pain"),
+            ("rule", "Medical"),
+            ("system", "pubdtrs"),
+            ("talkgroup", "4364"),
+            ("talkgroup_tag", "Pueblo West FD Disp"),
+            ("time", "1766300000"),
+            ("transmission_id", "4364-1766299990"),
+        ];
+        assert_eq!(cases.len(), PLACEHOLDERS.len());
+        for (name, want) in cases {
+            assert!(PLACEHOLDERS.contains(&name), "{name}");
+            assert_eq!(
+                fill(&format!("[{{{name}}}]"), &a).unwrap(),
+                format!("[{want}]")
+            );
+            // The sample alert fills in every one, so check() can try any template.
+            assert!(fill(&format!("{{{name}}}"), &sample_alert()).is_ok());
+        }
+    }
+
+    #[test]
+    fn template_keeps_its_own_braces() {
+        let t = r#"{"a":{"tg":{talkgroup}},"b":"{ not a name }","c":"{Title}","d":"{}","e":"{"#;
+        assert_eq!(
+            fill(t, &alert()).unwrap(),
+            r#"{"a":{"tg":4364},"b":"{ not a name }","c":"{Title}","d":"{}","e":"{"#
+        );
+    }
+
+    #[test]
+    fn template_text_cannot_break_out_of_its_quotes() {
+        let mut a = alert();
+        a.transcript = "say \"}, \"evil\": true, \"x\": \"\\\n".into();
+        assert_eq!(
+            fill(r#"{"text":"{transcript}"}"#, &a).unwrap(),
+            r#"{"text":"say \"}, \"evil\": true, \"x\": \"\\\n"}"#
+        );
+    }
+
+    #[test]
+    fn template_with_an_unknown_name_is_refused() {
+        let d = json_with_template("https://x.test/h", r#"{"text":"{transcrpt}"}"#);
+        let e = d.check().unwrap_err();
+        assert!(
+            e.contains("{transcrpt}") && e.contains("{transcript}"),
+            "{e}"
+        );
+        // send() stops before running curl.
+        assert!(send(&d, &alert()).is_err());
+    }
+
+    #[test]
+    fn template_replaces_the_standard_body() {
+        let mut d = json_with_template(
+            "https://x.test/h",
+            r#"{"id":"{transmission_id}","tg":{talkgroup}}"#,
+        );
+        d.header_name = "X-Api-Key".into();
+        d.header_value = "k_123".into();
+        let c = curl_config(&d, &alert());
+        assert!(
+            c.contains(r#"data-binary = "{\"id\":\"4364-1766299990\",\"tg\":4364}""#),
+            "{c}"
+        );
+        assert!(
+            c.contains("X-Api-Key: k_123") && !c.contains("title"),
+            "{c}"
+        );
+    }
+
+    #[test]
+    fn template_is_only_used_for_the_json_webhook() {
+        for kind in [Kind::Ntfy, Kind::Discord, Kind::Slack] {
+            let mut d = dest(kind, "https://x.test/h");
+            d.template = r#"{"id":"{transmission_id}","bad":"{nope}"}"#.into();
+            assert!(d.check().is_ok());
+            assert!(!curl_config(&d, &alert()).contains("4364-1766299990"));
+        }
+    }
+
+    #[test]
     fn long_text_is_cut() {
         let mut a = alert();
         a.body = "x".repeat(10_000);
@@ -754,6 +955,24 @@ mod tests {
                 "\"talkgroup\":4364,\"time\":1766300000,\"transmission_id\":\"4364-1766299990\"}"
             ),
             "{req}"
+        );
+    }
+
+    #[test]
+    fn template_really_posts_through_curl() {
+        std::env::set_var("NO_PROXY", "*");
+        std::env::set_var("no_proxy", "*");
+        if check_curl().is_err() {
+            return;
+        }
+        let (url, h) = fake_server("200 OK");
+        let t = "{\n  \"text\": \"{transcript}\",\n  \"tg\": {talkgroup}\n}";
+        send(&json_with_template(&url, t), &alert()).unwrap();
+        let req = h.join().unwrap();
+        let body = &req[req.find("\r\n\r\n").unwrap() + 4..];
+        assert_eq!(
+            body,
+            "{\n  \"text\": \"Pueblo West fire, at 960 East Saxony Drive, \\\"chest pain\\\"\",\n  \"tg\": 4364\n}"
         );
     }
 

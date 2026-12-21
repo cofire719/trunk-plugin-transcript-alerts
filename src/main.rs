@@ -122,6 +122,11 @@ struct Rule {
     /// Only for Other webhook (JSON). The header's value, such as the API key (for Authorization, "Bearer " and the token). Kept secret, like the address.
     #[schemars(extend("x-secret" = true))]
     header_value: String,
+    /// Webhook body template
+    ///
+    /// Only for Other webhook (JSON), optional. JSON to send in place of the standard body, with these filled in: {title}, {message}, {transcript}, {matched}, {rule}, {system}, {talkgroup}, {talkgroup_tag}, {time}, {transmission_id}. Put quotes around text ones, such as {"text": "{transcript}", "tg": {talkgroup}}. Leave empty for the standard body.
+    #[schemars(extend("x-multiline" = true))]
+    body_template: String,
 }
 
 impl Default for Rule {
@@ -139,6 +144,7 @@ impl Default for Rule {
             role_id: String::new(),
             header_name: String::new(),
             header_value: String::new(),
+            body_template: String::new(),
         }
     }
 }
@@ -178,8 +184,24 @@ impl Rule {
             } else {
                 String::new()
             },
+            template: if kind == Kind::Json {
+                self.body_template.trim().to_string()
+            } else {
+                String::new()
+            },
         };
         dest.check().map_err(|e| format!("{}: {e}", self.name))?;
+        if !dest.template.is_empty() {
+            // check() has filled it in once already, so only the JSON is left to see.
+            let filled = send::fill(&dest.template, &send::sample_alert())?;
+            serde_json::from_str::<serde_json::Value>(&filled).map_err(|e| {
+                format!(
+                    "{}: the body template isn't valid JSON once filled in ({e}); \
+                     put quotes around text placeholders, such as \"{{transcript}}\"",
+                    self.name
+                )
+            })?;
+        }
         Ok(dest)
     }
 }
@@ -336,6 +358,9 @@ impl Plugin for Alerts {
                 talkgroup: call.talkgroup,
                 time: product.time as i64,
                 transmission_id: product.transmission_id.clone(),
+                transcript: text.to_string(),
+                matched: found.join(", "),
+                talkgroup_tag: call.talkgroup_tag.trim().to_string(),
             };
             if !self.sender.queue(rule.dest.clone(), alert) {
                 self.stats.dropped.fetch_add(1, Ordering::Relaxed);
@@ -376,9 +401,13 @@ impl Plugin for Alerts {
             Err(e) => return reply.fail(e),
         };
         thread::spawn(move || {
+            let text = "This is a test from Transcript alerts. If you can read this, the rule can reach you.";
             let alert = Alert {
                 title: format!("Test alert: {}", rule.name),
-                body: "This is a test from Transcript alerts. If you can read this, the rule can reach you.".into(),
+                body: text.into(),
+                transcript: text.into(),
+                matched: String::new(),
+                talkgroup_tag: String::new(),
                 rule: rule.name.clone(),
                 system: String::new(),
                 talkgroup: 0,
@@ -400,4 +429,43 @@ impl Plugin for Alerts {
 
 fn main() {
     trunk_recorder_plugin::run::<Alerts>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn webhook(template: &str) -> Rule {
+        Rule {
+            service: Service::Json,
+            url: "https://x.test/h".into(),
+            body_template: template.into(),
+            ..Rule::default()
+        }
+    }
+
+    #[test]
+    fn body_template_must_be_json_once_filled_in() {
+        assert!(webhook("").dest().is_ok());
+        let ok = webhook("{\"text\": \"{transcript}\",\n \"tg\": {talkgroup}, \"t\": {time}}");
+        assert_eq!(ok.dest().unwrap().template, ok.body_template);
+        for bad in [
+            r#"{"text": {transcript}}"#,
+            r#"{"id": {transmission_id}}"#,
+            r#"{"text": "{transcript}""#,
+            "not json",
+        ] {
+            let e = webhook(bad).dest().unwrap_err();
+            assert!(e.contains("isn't valid JSON"), "{bad}: {e}");
+        }
+        let e = webhook(r#"{"text": "{transcrpt}"}"#).dest().unwrap_err();
+        assert!(e.contains("unknown placeholder"), "{e}");
+    }
+
+    #[test]
+    fn body_template_is_only_for_the_json_webhook() {
+        let mut r = webhook("not json");
+        r.service = Service::Ntfy;
+        assert!(r.dest().unwrap().template.is_empty());
+    }
 }
