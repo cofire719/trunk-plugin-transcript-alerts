@@ -1,0 +1,355 @@
+//! Sending an alert by running `curl`, so the plugin needs no web or TLS code of its own.
+//! The address and token go to curl on its standard input, never on its command line,
+//! so they don't show up in `ps`. Standard library only.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    Ntfy,
+    Discord,
+    Slack,
+    /// A plain JSON object, for anything else that takes a webhook.
+    Json,
+}
+
+#[derive(Debug, Clone)]
+pub struct Dest {
+    pub kind: Kind,
+    pub url: String,
+    /// ntfy access token, if the topic needs one.
+    pub token: String,
+    /// ntfy: min, low, default, high or urgent.
+    pub priority: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Alert {
+    pub title: String,
+    pub body: String,
+    pub rule: String,
+    pub system: String,
+    pub talkgroup: u32,
+}
+
+/// Escape for a JSON string (the part between the quotes).
+pub fn json_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+/// Escape for a double-quoted value in a curl config file.
+pub fn cfg_quote(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+/// A header value: printable ASCII only, one line. ntfy would otherwise reject names with accents.
+pub fn header_safe(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else if c.is_ascii_control() { ' ' } else { '?' }).collect()
+}
+
+fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
+/// What goes to curl on standard input: its config file (`curl -K -`).
+pub fn curl_config(d: &Dest, a: &Alert) -> String {
+    let mut c = String::new();
+    c.push_str(&format!("url = \"{}\"\n", cfg_quote(&d.url)));
+    c.push_str("request = \"POST\"\n");
+    match d.kind {
+        Kind::Ntfy => {
+            c.push_str("header = \"Content-Type: text/plain; charset=utf-8\"\n");
+            c.push_str(&format!("header = \"Title: {}\"\n", cfg_quote(&header_safe(&a.title))));
+            let p = header_safe(d.priority.trim());
+            c.push_str(&format!("header = \"Priority: {}\"\n", if p.is_empty() { "high".to_string() } else { cfg_quote(&p) }));
+            c.push_str("header = \"Tags: rotating_light\"\n");
+            if !d.token.trim().is_empty() {
+                c.push_str(&format!("header = \"Authorization: Bearer {}\"\n", cfg_quote(&header_safe(d.token.trim()))));
+            }
+            c.push_str(&format!("data-binary = \"{}\"\n", cfg_quote(&cut(&a.body, 3000))));
+        }
+        Kind::Discord => {
+            c.push_str("header = \"Content-Type: application/json\"\n");
+            let text = format!("**{}**\n{}", a.title, cut(&a.body, 1500));
+            c.push_str(&format!("data-binary = \"{}\"\n", cfg_quote(&format!("{{\"content\":\"{}\"}}", json_escape(&cut(&text, 1900))))));
+        }
+        Kind::Slack => {
+            c.push_str("header = \"Content-Type: application/json\"\n");
+            let text = format!("*{}*\n{}", a.title, cut(&a.body, 3000));
+            c.push_str(&format!("data-binary = \"{}\"\n", cfg_quote(&format!("{{\"text\":\"{}\"}}", json_escape(&text)))));
+        }
+        Kind::Json => {
+            c.push_str("header = \"Content-Type: application/json\"\n");
+            let j = format!(
+                "{{\"title\":\"{}\",\"message\":\"{}\",\"rule\":\"{}\",\"system\":\"{}\",\"talkgroup\":{}}}",
+                json_escape(&a.title),
+                json_escape(&cut(&a.body, 3000)),
+                json_escape(&a.rule),
+                json_escape(&a.system),
+                a.talkgroup
+            );
+            c.push_str(&format!("data-binary = \"{}\"\n", cfg_quote(&j)));
+        }
+    }
+    c
+}
+
+/// Only http and https, so a mistyped address can never read a file or reach another protocol.
+const CURL_ARGS: [&str; 10] = ["-sS", "--fail", "--proto", "=http,https", "-m", "15", "--retry", "2", "-K", "-"];
+
+pub fn check_curl() -> Result<(), String> {
+    Command::new("curl").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|_| ()).map_err(|_| "curl isn't installed (sudo apt install curl)".to_string())
+}
+
+/// Send one alert. Blocks until curl is done (at most about 45 s with its retries).
+pub fn send(d: &Dest, a: &Alert) -> Result<(), String> {
+    let mut child = Command::new("curl")
+        .args(CURL_ARGS)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("can't run curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(curl_config(d, a).as_bytes()).map_err(|e| format!("curl: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("failed").trim().to_string();
+        Err(redact(&msg, &d.url))
+    }
+}
+
+/// Where an address leads, without the secret part: `https://ntfy.sh/…`.
+pub fn host_of(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or("");
+    format!("{}://{}/…", url.split("://").next().filter(|_| url.contains("://")).unwrap_or("https"), host)
+}
+
+fn redact(msg: &str, url: &str) -> String {
+    if url.is_empty() {
+        msg.to_string()
+    } else {
+        msg.replace(url, &host_of(url))
+    }
+}
+
+/// A small queue and one worker, so a slow server never holds up the recorder's events.
+pub type Done = Arc<dyn Fn(&Alert, Result<(), String>) + Send + Sync>;
+
+pub struct Sender {
+    tx: Option<SyncSender<(Dest, Alert)>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Sender {
+    /// `done` is told how each alert went: Ok, or why not.
+    pub fn new(done: Done) -> Sender {
+        let (tx, rx) = sync_channel::<(Dest, Alert)>(16);
+        let worker = thread::spawn(move || {
+            while let Ok((d, a)) = rx.recv() {
+                let r = send(&d, &a);
+                done(&a, r);
+            }
+        });
+        Sender { tx: Some(tx), worker: Some(worker) }
+    }
+
+    /// False if 16 alerts are already waiting (the server is down or very slow).
+    pub fn queue(&self, d: Dest, a: Alert) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.try_send((d, a)).is_ok())
+    }
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    fn alert() -> Alert {
+        Alert {
+            title: "Pueblo West FD Disp (4364)".into(),
+            body: "Pueblo West fire, at 960 East Saxony Drive, \"chest pain\"\nmatched: chest pain".into(),
+            rule: "Medical".into(),
+            system: "pubdtrs".into(),
+            talkgroup: 4364,
+        }
+    }
+
+    fn dest(kind: Kind, url: &str) -> Dest {
+        Dest { kind, url: url.into(), token: String::new(), priority: String::new() }
+    }
+
+    #[test]
+    fn escapes() {
+        assert_eq!(json_escape("a\"b\\c\nd\te\u{1}"), "a\\\"b\\\\c\\nd\\te\\u0001");
+        assert_eq!(cfg_quote("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+        assert_eq!(header_safe("Café\nTG"), "Caf? TG");
+    }
+
+    #[test]
+    fn ntfy_config_has_headers_and_body() {
+        let mut d = dest(Kind::Ntfy, "https://ntfy.sh/secret-topic");
+        d.token = "tk_abc".into();
+        d.priority = "urgent".into();
+        let c = curl_config(&d, &alert());
+        assert!(c.contains("url = \"https://ntfy.sh/secret-topic\""));
+        assert!(c.contains("header = \"Title: Pueblo West FD Disp (4364)\""));
+        assert!(c.contains("header = \"Priority: urgent\""));
+        assert!(c.contains("header = \"Authorization: Bearer tk_abc\""));
+        assert!(c.contains("data-binary = \"Pueblo West fire, at 960 East Saxony Drive, \\\"chest pain\\\"\\nmatched: chest pain\""));
+        let none = curl_config(&dest(Kind::Ntfy, "https://ntfy.sh/x"), &alert());
+        assert!(none.contains("Priority: high") && !none.contains("Authorization"));
+    }
+
+    #[test]
+    fn webhook_bodies_are_valid_json_shapes() {
+        let d = curl_config(&dest(Kind::Discord, "https://discord.com/api/webhooks/1/x"), &alert());
+        assert!(d.contains("application/json"));
+        assert!(d.contains("{\\\"content\\\":\\\"**Pueblo West FD Disp (4364)**\\\\n"), "{d}");
+        let s = curl_config(&dest(Kind::Slack, "https://hooks.slack.com/services/x"), &alert());
+        assert!(s.contains("{\\\"text\\\":\\\"*Pueblo West FD Disp (4364)*"), "{s}");
+        let j = curl_config(&dest(Kind::Json, "https://example.test/hook"), &alert());
+        assert!(j.contains("\\\"talkgroup\\\":4364}"), "{j}");
+        assert!(j.contains("\\\"rule\\\":\\\"Medical\\\""), "{j}");
+    }
+
+    #[test]
+    fn long_text_is_cut() {
+        let mut a = alert();
+        a.body = "x".repeat(10_000);
+        let c = curl_config(&dest(Kind::Discord, "https://d.test/h"), &a);
+        assert!(c.len() < 2400, "{}", c.len());
+        let c = curl_config(&dest(Kind::Ntfy, "https://n.test/t"), &a);
+        assert!(c.len() < 3400, "{}", c.len());
+    }
+
+    #[test]
+    fn address_is_hidden_in_messages() {
+        assert_eq!(host_of("https://ntfy.sh/my-secret-topic"), "https://ntfy.sh/…");
+        assert_eq!(host_of("http://192.168.1.5:8080/a/b"), "http://192.168.1.5:8080/…");
+        assert_eq!(redact("curl: (22) error at https://ntfy.sh/s", "https://ntfy.sh/s"), "curl: (22) error at https://ntfy.sh/…");
+    }
+
+    /// A one-request web server on localhost, to see what curl really sends.
+    fn fake_server(status: &str) -> (String, std::thread::JoinHandle<String>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/topic", l.local_addr().unwrap());
+        let status = status.to_string();
+        let h = thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                let n = s.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got).to_string();
+                if let Some(i) = text.find("\r\n\r\n") {
+                    let len = text[..i].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                    if got.len() >= i + 4 + len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let _ = s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+            String::from_utf8_lossy(&got).to_string()
+        });
+        (url, h)
+    }
+
+    #[test]
+    fn really_posts_through_curl() {
+        std::env::set_var("NO_PROXY", "*");
+        std::env::set_var("no_proxy", "*");
+        if check_curl().is_err() {
+            eprintln!("curl not installed; skipping");
+            return;
+        }
+        let (url, h) = fake_server("200 OK");
+        let mut d = dest(Kind::Ntfy, &url);
+        d.token = "tk_secret".into();
+        send(&d, &alert()).unwrap();
+        let req = h.join().unwrap();
+        assert!(req.starts_with("POST /topic HTTP/1.1"), "{req}");
+        assert!(req.contains("Title: Pueblo West FD Disp (4364)"), "{req}");
+        assert!(req.contains("Authorization: Bearer tk_secret"), "{req}");
+        assert!(req.ends_with("matched: chest pain"), "{req}");
+        assert!(req.contains("\"chest pain\""), "{req}");
+    }
+
+    #[test]
+    fn server_error_is_reported_without_the_address() {
+        std::env::set_var("NO_PROXY", "*");
+        std::env::set_var("no_proxy", "*");
+        if check_curl().is_err() {
+            return;
+        }
+        let (url, _h) = fake_server("403 Forbidden");
+        let e = send(&dest(Kind::Discord, &url), &alert()).unwrap_err();
+        assert!(e.contains("403") || e.to_lowercase().contains("error"), "{e}");
+        assert!(!e.contains("/topic"), "{e}");
+    }
+
+    #[test]
+    fn sender_reports_each_alert() {
+        let log: Arc<Mutex<Vec<(u32, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let l2 = log.clone();
+        let s = Sender::new(Arc::new(move |a, r| l2.lock().unwrap().push((a.talkgroup, r.is_ok()))));
+        // Nothing listens on port 9 of localhost, so curl fails fast.
+        std::env::set_var("NO_PROXY", "*");
+        assert!(s.queue(dest(Kind::Json, "http://127.0.0.1:9/x"), alert()));
+        drop(s);
+        assert_eq!(log.lock().unwrap().as_slice(), &[(4364, false)]);
+    }
+}
