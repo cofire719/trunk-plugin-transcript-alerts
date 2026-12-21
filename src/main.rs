@@ -17,7 +17,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use trunk_recorder_plugin::filter::Talkgroups;
 use trunk_recorder_plugin::protocol::Action;
-use trunk_recorder_plugin::{Host, Manifest, Plugin, Product, ProductData, Reply, Setup, State, TalkgroupFilter, Topic};
+use trunk_recorder_plugin::{
+    Host, Manifest, Plugin, Product, ProductData, Reply, Setup, State, TalkgroupFilter, Topic,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", default)]
@@ -35,7 +37,10 @@ struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { rules: Vec::new(), quiet_seconds: 120 }
+        Config {
+            rules: Vec::new(),
+            quiet_seconds: 120,
+        }
     }
 }
 
@@ -129,9 +134,17 @@ impl Rule {
             return Err(format!("{}: set the address to send alerts to", self.name));
         }
         if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err(format!("{}: the address must start with https:// (or http://)", self.name));
+            return Err(format!(
+                "{}: the address must start with https:// (or http://)",
+                self.name
+            ));
         }
-        Ok(Dest { kind: self.service.kind(), url, token: self.token.trim().to_string(), priority: self.priority.trim().to_string() })
+        Ok(Dest {
+            kind: self.service.kind(),
+            url,
+            token: self.token.trim().to_string(),
+            priority: self.priority.trim().to_string(),
+        })
     }
 }
 
@@ -166,26 +179,50 @@ impl Plugin for Alerts {
     type SystemConfig = trunk_recorder_plugin::NoConfig;
 
     fn manifest() -> Manifest {
-        Manifest { name: "Transcript alerts".into(), subscribe: vec![Topic::Product(Some("transcript".into()))], ..trunk_recorder_plugin::manifest!() }
+        Manifest {
+            name: "Transcript alerts".into(),
+            subscribe: vec![Topic::Product(Some("transcript".into()))],
+            ..trunk_recorder_plugin::manifest!()
+        }
     }
 
-    fn start(host: Host, setup: Setup<Config, trunk_recorder_plugin::NoConfig>) -> Result<Self, String> {
+    fn start(
+        host: Host,
+        setup: Setup<Config, trunk_recorder_plugin::NoConfig>,
+    ) -> Result<Self, String> {
         let mut rules = Vec::new();
         for r in setup.config.rules.iter().filter(|r| r.enabled) {
             let words = Words::new(&r.words, &r.ignore);
             if words.is_empty() {
-                return Err(format!("{}: add at least one word or phrase to listen for (or turn the rule off)", r.name));
+                return Err(format!(
+                    "{}: add at least one word or phrase to listen for (or turn the rule off)",
+                    r.name
+                ));
             }
             let dest = r.dest()?;
             let filter = r.talkgroups.filter_for(&r.name)?;
             host.info(format!(
                 "{}: {} -> {} ({})",
                 r.name,
-                if filter.is_empty() { "every talkgroup".to_string() } else { filter.describe() },
+                if filter.is_empty() {
+                    "every talkgroup".to_string()
+                } else {
+                    filter.describe()
+                },
                 send::host_of(&dest.url),
-                r.words.iter().filter(|w| !w.trim().is_empty()).cloned().collect::<Vec<_>>().join(", ")
+                r.words
+                    .iter()
+                    .filter(|w| !w.trim().is_empty())
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
-            rules.push(Live { name: r.name.clone(), words, filter, dest });
+            rules.push(Live {
+                name: r.name.clone(),
+                words,
+                filter,
+                dest,
+            });
         }
         if rules.is_empty() {
             return Err("add an alert rule (or turn one on) in this plugin's settings".into());
@@ -202,11 +239,21 @@ impl Plugin for Alerts {
                 Err(e) => {
                     stats.failed.fetch_add(1, Ordering::Relaxed);
                     host.warn(format!("alert for {} not sent: {e}", a.rule));
-                    host.status(State::Warning, format!("the last alert ({}) was not sent: {e}", a.rule));
+                    host.status(
+                        State::Warning,
+                        format!("the last alert ({}) was not sent: {e}", a.rule),
+                    );
                 }
             }))
         };
-        host.status(State::Ok, format!("watching transcripts with {} rule{}", rules.len(), if rules.len() == 1 { "" } else { "s" }));
+        host.status(
+            State::Ok,
+            format!(
+                "watching transcripts with {} rule{}",
+                rules.len(),
+                if rules.len() == 1 { "" } else { "s" }
+            ),
+        );
         Ok(Alerts {
             host,
             rules,
@@ -218,7 +265,9 @@ impl Plugin for Alerts {
     }
 
     fn product(&mut self, product: Product) {
-        let ProductData::Transcript(t) = &product.data else { return };
+        let ProductData::Transcript(t) = &product.data else {
+            return;
+        };
         let Some(call) = &product.call else { return };
         let text = t.text.trim();
         if text.is_empty() {
@@ -230,7 +279,9 @@ impl Plugin for Alerts {
             if !rule.filter.passes(call.talkgroup) {
                 continue;
             }
-            let Some(found) = rule.words.check(text) else { continue };
+            let Some(found) = rule.words.check(text) else {
+                continue;
+            };
             self.stats.matched.fetch_add(1, Ordering::Relaxed);
             if !self.cooldown.allow(i, call.talkgroup, now) {
                 self.stats.quieted.fetch_add(1, Ordering::Relaxed);
@@ -250,7 +301,10 @@ impl Plugin for Alerts {
             };
             if !self.sender.queue(rule.dest.clone(), alert) {
                 self.stats.dropped.fetch_add(1, Ordering::Relaxed);
-                self.host.warn(format!("{}: too many alerts waiting to be sent; this one was dropped", rule.name));
+                self.host.warn(format!(
+                    "{}: too many alerts waiting to be sent; this one was dropped",
+                    rule.name
+                ));
             }
         }
         if self.last_status.elapsed() >= Duration::from_secs(10) {
@@ -292,7 +346,10 @@ impl Plugin for Alerts {
                 talkgroup: 0,
             };
             match send::send(&dest, &alert) {
-                Ok(()) => reply.ok(format!("Sent to {}. Check that it arrived.", send::host_of(&dest.url))),
+                Ok(()) => reply.ok(format!(
+                    "Sent to {}. Check that it arrived.",
+                    send::host_of(&dest.url)
+                )),
                 Err(e) => reply.fail(e),
             }
         });

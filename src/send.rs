@@ -72,7 +72,17 @@ pub fn cfg_quote(s: &str) -> String {
 
 /// A header value: printable ASCII only, one line. ntfy would otherwise reject names with accents.
 pub fn header_safe(s: &str) -> String {
-    s.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else if c.is_ascii_control() { ' ' } else { '?' }).collect()
+    s.chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() {
+                c
+            } else if c.is_ascii_control() {
+                ' '
+            } else {
+                '?'
+            }
+        })
+        .collect()
 }
 
 fn cut(s: &str, max: usize) -> String {
@@ -93,24 +103,49 @@ pub fn curl_config(d: &Dest, a: &Alert) -> String {
     match d.kind {
         Kind::Ntfy => {
             c.push_str("header = \"Content-Type: text/plain; charset=utf-8\"\n");
-            c.push_str(&format!("header = \"Title: {}\"\n", cfg_quote(&header_safe(&a.title))));
+            c.push_str(&format!(
+                "header = \"Title: {}\"\n",
+                cfg_quote(&header_safe(&a.title))
+            ));
             let p = header_safe(d.priority.trim());
-            c.push_str(&format!("header = \"Priority: {}\"\n", if p.is_empty() { "high".to_string() } else { cfg_quote(&p) }));
+            c.push_str(&format!(
+                "header = \"Priority: {}\"\n",
+                if p.is_empty() {
+                    "high".to_string()
+                } else {
+                    cfg_quote(&p)
+                }
+            ));
             c.push_str("header = \"Tags: rotating_light\"\n");
             if !d.token.trim().is_empty() {
-                c.push_str(&format!("header = \"Authorization: Bearer {}\"\n", cfg_quote(&header_safe(d.token.trim()))));
+                c.push_str(&format!(
+                    "header = \"Authorization: Bearer {}\"\n",
+                    cfg_quote(&header_safe(d.token.trim()))
+                ));
             }
-            c.push_str(&format!("data-binary = \"{}\"\n", cfg_quote(&cut(&a.body, 3000))));
+            c.push_str(&format!(
+                "data-binary = \"{}\"\n",
+                cfg_quote(&cut(&a.body, 3000))
+            ));
         }
         Kind::Discord => {
             c.push_str("header = \"Content-Type: application/json\"\n");
             let text = format!("**{}**\n{}", a.title, cut(&a.body, 1500));
-            c.push_str(&format!("data-binary = \"{}\"\n", cfg_quote(&format!("{{\"content\":\"{}\"}}", json_escape(&cut(&text, 1900))))));
+            c.push_str(&format!(
+                "data-binary = \"{}\"\n",
+                cfg_quote(&format!(
+                    "{{\"content\":\"{}\"}}",
+                    json_escape(&cut(&text, 1900))
+                ))
+            ));
         }
         Kind::Slack => {
             c.push_str("header = \"Content-Type: application/json\"\n");
             let text = format!("*{}*\n{}", a.title, cut(&a.body, 3000));
-            c.push_str(&format!("data-binary = \"{}\"\n", cfg_quote(&format!("{{\"text\":\"{}\"}}", json_escape(&text)))));
+            c.push_str(&format!(
+                "data-binary = \"{}\"\n",
+                cfg_quote(&format!("{{\"text\":\"{}\"}}", json_escape(&text)))
+            ));
         }
         Kind::Json => {
             c.push_str("header = \"Content-Type: application/json\"\n");
@@ -129,10 +164,27 @@ pub fn curl_config(d: &Dest, a: &Alert) -> String {
 }
 
 /// Only http and https, so a mistyped address can never read a file or reach another protocol.
-const CURL_ARGS: [&str; 10] = ["-sS", "--fail", "--proto", "=http,https", "-m", "15", "--retry", "2", "-K", "-"];
+const CURL_ARGS: [&str; 10] = [
+    "-sS",
+    "--fail",
+    "--proto",
+    "=http,https",
+    "-m",
+    "15",
+    "--retry",
+    "2",
+    "-K",
+    "-",
+];
 
 pub fn check_curl() -> Result<(), String> {
-    Command::new("curl").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|_| ()).map_err(|_| "curl isn't installed (sudo apt install curl)".to_string())
+    Command::new("curl")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|_| ())
+        .map_err(|_| "curl isn't installed (sudo apt install curl)".to_string())
 }
 
 /// Send one alert. Blocks until curl is done (at most about 45 s with its retries).
@@ -145,13 +197,20 @@ pub fn send(d: &Dest, a: &Alert) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("can't run curl: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(curl_config(d, a).as_bytes()).map_err(|e| format!("curl: {e}"))?;
+        stdin
+            .write_all(curl_config(d, a).as_bytes())
+            .map_err(|e| format!("curl: {e}"))?;
     }
     let out = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
     if out.status.success() {
         Ok(())
     } else {
-        let msg = String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("failed").trim().to_string();
+        let msg = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .next()
+            .unwrap_or("failed")
+            .trim()
+            .to_string();
         Err(redact(&msg, &d.url))
     }
 }
@@ -160,7 +219,14 @@ pub fn send(d: &Dest, a: &Alert) -> Result<(), String> {
 pub fn host_of(url: &str) -> String {
     let rest = url.split("://").nth(1).unwrap_or(url);
     let host = rest.split('/').next().unwrap_or("");
-    format!("{}://{}/…", url.split("://").next().filter(|_| url.contains("://")).unwrap_or("https"), host)
+    format!(
+        "{}://{}/…",
+        url.split("://")
+            .next()
+            .filter(|_| url.contains("://"))
+            .unwrap_or("https"),
+        host
+    )
 }
 
 fn redact(msg: &str, url: &str) -> String {
@@ -189,12 +255,17 @@ impl Sender {
                 done(&a, r);
             }
         });
-        Sender { tx: Some(tx), worker: Some(worker) }
+        Sender {
+            tx: Some(tx),
+            worker: Some(worker),
+        }
     }
 
     /// False if 16 alerts are already waiting (the server is down or very slow).
     pub fn queue(&self, d: Dest, a: Alert) -> bool {
-        self.tx.as_ref().is_some_and(|tx| tx.try_send((d, a)).is_ok())
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send((d, a)).is_ok())
     }
 }
 
@@ -217,7 +288,8 @@ mod tests {
     fn alert() -> Alert {
         Alert {
             title: "Pueblo West FD Disp (4364)".into(),
-            body: "Pueblo West fire, at 960 East Saxony Drive, \"chest pain\"\nmatched: chest pain".into(),
+            body: "Pueblo West fire, at 960 East Saxony Drive, \"chest pain\"\nmatched: chest pain"
+                .into(),
             rule: "Medical".into(),
             system: "pubdtrs".into(),
             talkgroup: 4364,
@@ -225,12 +297,20 @@ mod tests {
     }
 
     fn dest(kind: Kind, url: &str) -> Dest {
-        Dest { kind, url: url.into(), token: String::new(), priority: String::new() }
+        Dest {
+            kind,
+            url: url.into(),
+            token: String::new(),
+            priority: String::new(),
+        }
     }
 
     #[test]
     fn escapes() {
-        assert_eq!(json_escape("a\"b\\c\nd\te\u{1}"), "a\\\"b\\\\c\\nd\\te\\u0001");
+        assert_eq!(
+            json_escape("a\"b\\c\nd\te\u{1}"),
+            "a\\\"b\\\\c\\nd\\te\\u0001"
+        );
         assert_eq!(cfg_quote("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
         assert_eq!(header_safe("Café\nTG"), "Caf? TG");
     }
@@ -252,11 +332,23 @@ mod tests {
 
     #[test]
     fn webhook_bodies_are_valid_json_shapes() {
-        let d = curl_config(&dest(Kind::Discord, "https://discord.com/api/webhooks/1/x"), &alert());
+        let d = curl_config(
+            &dest(Kind::Discord, "https://discord.com/api/webhooks/1/x"),
+            &alert(),
+        );
         assert!(d.contains("application/json"));
-        assert!(d.contains("{\\\"content\\\":\\\"**Pueblo West FD Disp (4364)**\\\\n"), "{d}");
-        let s = curl_config(&dest(Kind::Slack, "https://hooks.slack.com/services/x"), &alert());
-        assert!(s.contains("{\\\"text\\\":\\\"*Pueblo West FD Disp (4364)*"), "{s}");
+        assert!(
+            d.contains("{\\\"content\\\":\\\"**Pueblo West FD Disp (4364)**\\\\n"),
+            "{d}"
+        );
+        let s = curl_config(
+            &dest(Kind::Slack, "https://hooks.slack.com/services/x"),
+            &alert(),
+        );
+        assert!(
+            s.contains("{\\\"text\\\":\\\"*Pueblo West FD Disp (4364)*"),
+            "{s}"
+        );
         let j = curl_config(&dest(Kind::Json, "https://example.test/hook"), &alert());
         assert!(j.contains("\\\"talkgroup\\\":4364}"), "{j}");
         assert!(j.contains("\\\"rule\\\":\\\"Medical\\\""), "{j}");
@@ -274,9 +366,18 @@ mod tests {
 
     #[test]
     fn address_is_hidden_in_messages() {
-        assert_eq!(host_of("https://ntfy.sh/my-secret-topic"), "https://ntfy.sh/…");
-        assert_eq!(host_of("http://192.168.1.5:8080/a/b"), "http://192.168.1.5:8080/…");
-        assert_eq!(redact("curl: (22) error at https://ntfy.sh/s", "https://ntfy.sh/s"), "curl: (22) error at https://ntfy.sh/…");
+        assert_eq!(
+            host_of("https://ntfy.sh/my-secret-topic"),
+            "https://ntfy.sh/…"
+        );
+        assert_eq!(
+            host_of("http://192.168.1.5:8080/a/b"),
+            "http://192.168.1.5:8080/…"
+        );
+        assert_eq!(
+            redact("curl: (22) error at https://ntfy.sh/s", "https://ntfy.sh/s"),
+            "curl: (22) error at https://ntfy.sh/…"
+        );
     }
 
     /// A one-request web server on localhost, to see what curl really sends.
@@ -293,7 +394,14 @@ mod tests {
                 got.extend_from_slice(&buf[..n]);
                 let text = String::from_utf8_lossy(&got).to_string();
                 if let Some(i) = text.find("\r\n\r\n") {
-                    let len = text[..i].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                    let len = text[..i]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
                     if got.len() >= i + 4 + len {
                         break;
                     }
@@ -302,7 +410,10 @@ mod tests {
                     break;
                 }
             }
-            let _ = s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+            let _ = s.write_all(
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
             String::from_utf8_lossy(&got).to_string()
         });
         (url, h)
@@ -337,7 +448,10 @@ mod tests {
         }
         let (url, _h) = fake_server("403 Forbidden");
         let e = send(&dest(Kind::Discord, &url), &alert()).unwrap_err();
-        assert!(e.contains("403") || e.to_lowercase().contains("error"), "{e}");
+        assert!(
+            e.contains("403") || e.to_lowercase().contains("error"),
+            "{e}"
+        );
         assert!(!e.contains("/topic"), "{e}");
     }
 
@@ -345,7 +459,9 @@ mod tests {
     fn sender_reports_each_alert() {
         let log: Arc<Mutex<Vec<(u32, bool)>>> = Arc::new(Mutex::new(Vec::new()));
         let l2 = log.clone();
-        let s = Sender::new(Arc::new(move |a, r| l2.lock().unwrap().push((a.talkgroup, r.is_ok()))));
+        let s = Sender::new(Arc::new(move |a, r| {
+            l2.lock().unwrap().push((a.talkgroup, r.is_ok()))
+        }));
         // Nothing listens on port 9 of localhost, so curl fails fast.
         std::env::set_var("NO_PROXY", "*");
         assert!(s.queue(dest(Kind::Json, "http://127.0.0.1:9/x"), alert()));

@@ -44,7 +44,11 @@ impl Phrase {
     fn found_in(&self, padded: &str) -> bool {
         // `padded` is the transcript with a space on both ends, so a phrase can only match
         // whole words at its start; at its end too unless it is a prefix.
-        let needle = if self.prefix { format!(" {}", self.text) } else { format!(" {} ", self.text) };
+        let needle = if self.prefix {
+            format!(" {}", self.text)
+        } else {
+            format!(" {} ", self.text)
+        };
         padded.contains(&needle)
     }
 }
@@ -75,7 +79,12 @@ impl Words {
         if self.ignore.iter().any(|p| p.found_in(&padded)) {
             return None;
         }
-        let found: Vec<String> = self.look_for.iter().filter(|p| p.found_in(&padded)).map(|p| p.text.clone()).collect();
+        let found: Vec<String> = self
+            .look_for
+            .iter()
+            .filter(|p| p.found_in(&padded))
+            .map(|p| p.text.clone())
+            .collect();
         (!found.is_empty()).then_some(found)
     }
 }
@@ -88,14 +97,18 @@ pub struct Cooldown {
 
 impl Cooldown {
     pub fn new(window: Duration) -> Cooldown {
-        Cooldown { window, last: HashMap::new() }
+        Cooldown {
+            window,
+            last: HashMap::new(),
+        }
     }
 
     /// True (and remembers it) if this rule may alert for this talkgroup now.
     pub fn allow(&mut self, rule: usize, talkgroup: u32, now: Instant) -> bool {
         if self.last.len() > 2000 {
             let window = self.window;
-            self.last.retain(|_, t| now.saturating_duration_since(*t) < window);
+            self.last
+                .retain(|_, t| now.saturating_duration_since(*t) < window);
         }
         match self.last.get(&(rule, talkgroup)) {
             Some(t) if now.saturating_duration_since(*t) < self.window => false,
@@ -147,7 +160,9 @@ mod tests {
     #[test]
     fn several_hits_are_all_listed() {
         let w = words(&["working fire", "entrapment", "mayday"], &[]);
-        let hit = w.check("Mayday mayday, working fire, possible entrapment").unwrap();
+        let hit = w
+            .check("Mayday mayday, working fire, possible entrapment")
+            .unwrap();
         assert_eq!(hit.len(), 3);
     }
 
