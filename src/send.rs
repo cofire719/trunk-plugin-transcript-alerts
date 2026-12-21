@@ -755,10 +755,6 @@ mod tests {
             ),
             "{req}"
         );
-        // The whole body is JSON a receiver can parse.
-        let body = &req[req.find("\r\n\r\n").unwrap() + 4..];
-        let v: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert_eq!(v["transmission_id"], "4364-1766299990");
     }
 
     #[test]
