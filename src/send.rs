@@ -78,6 +78,10 @@ pub struct Alert {
     pub rule: String,
     pub system: String,
     pub talkgroup: u32,
+    /// Unix seconds: when the transcript was made.
+    pub time: i64,
+    /// The call's id on this recorder (unique per call). Empty for a test alert.
+    pub transmission_id: String,
 }
 
 /// Escape for a JSON string (the part between the quotes).
@@ -224,12 +228,14 @@ pub fn curl_config(d: &Dest, a: &Alert) -> String {
                 ));
             }
             let j = format!(
-                "{{\"title\":\"{}\",\"message\":\"{}\",\"rule\":\"{}\",\"system\":\"{}\",\"talkgroup\":{}}}",
+                "{{\"title\":\"{}\",\"message\":\"{}\",\"rule\":\"{}\",\"system\":\"{}\",\"talkgroup\":{},\"time\":{},\"transmission_id\":\"{}\"}}",
                 json_escape(&a.title),
                 json_escape(&cut(&a.body, 3000)),
                 json_escape(&a.rule),
                 json_escape(&a.system),
-                a.talkgroup
+                a.talkgroup,
+                a.time,
+                json_escape(&a.transmission_id)
             );
             c.push_str(&format!("data-binary = \"{}\"\n", cfg_quote(&j)));
         }
@@ -368,6 +374,8 @@ mod tests {
             rule: "Medical".into(),
             system: "pubdtrs".into(),
             talkgroup: 4364,
+            time: 1_766_300_000,
+            transmission_id: "4364-1766299990".into(),
         }
     }
 
@@ -443,7 +451,10 @@ mod tests {
             "{s}"
         );
         let j = curl_config(&dest(Kind::Json, "https://example.test/hook"), &alert());
-        assert!(j.contains("\\\"talkgroup\\\":4364}"), "{j}");
+        assert!(
+            j.contains("\\\"talkgroup\\\":4364,\\\"time\\\":1766300000,\\\"transmission_id\\\":\\\"4364-1766299990\\\"}"),
+            "{j}"
+        );
         assert!(j.contains("\\\"rule\\\":\\\"Medical\\\""), "{j}");
     }
 
@@ -738,7 +749,16 @@ mod tests {
         let req = h.join().unwrap();
         assert!(req.contains("\r\nX-Api-Key: k_secret\r\n"), "{req}");
         assert!(req.contains("Content-Type: application/json"), "{req}");
-        assert!(req.ends_with("\"talkgroup\":4364}"), "{req}");
+        assert!(
+            req.ends_with(
+                "\"talkgroup\":4364,\"time\":1766300000,\"transmission_id\":\"4364-1766299990\"}"
+            ),
+            "{req}"
+        );
+        // The whole body is JSON a receiver can parse.
+        let body = &req[req.find("\r\n\r\n").unwrap() + 4..];
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["transmission_id"], "4364-1766299990");
     }
 
     #[test]

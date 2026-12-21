@@ -334,6 +334,8 @@ impl Plugin for Alerts {
                 rule: rule.name.clone(),
                 system: call.short_name.clone(),
                 talkgroup: call.talkgroup,
+                time: product.time as i64,
+                transmission_id: product.transmission_id.clone(),
             };
             if !self.sender.queue(rule.dest.clone(), alert) {
                 self.stats.dropped.fetch_add(1, Ordering::Relaxed);
@@ -380,6 +382,10 @@ impl Plugin for Alerts {
                 rule: rule.name.clone(),
                 system: String::new(),
                 talkgroup: 0,
+                time: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64),
+                transmission_id: String::new(),
             };
             match send::send(&dest, &alert) {
                 Ok(()) => reply.ok(format!(
