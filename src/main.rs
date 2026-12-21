@@ -113,6 +113,15 @@ struct Rule {
     ///
     /// Only for Discord. The role's ID, numbers only, to ping on each alert; leave empty for no ping. In Discord: turn on Developer Mode (User Settings, Advanced), then Server Settings, Roles, right-click the role, Copy Role ID. Only that role is pinged, never @everyone or @here.
     role_id: String,
+    /// Webhook header name
+    ///
+    /// Only for Other webhook (JSON). A header to send with each alert, for a webhook that needs a key: such as X-Api-Key, or Authorization. Letters, digits and dashes only. Leave empty for none.
+    header_name: String,
+    /// Webhook header value
+    ///
+    /// Only for Other webhook (JSON). The header's value, such as the API key (for Authorization, "Bearer " and the token). Kept secret, like the address.
+    #[schemars(extend("x-secret" = true))]
+    header_value: String,
 }
 
 impl Default for Rule {
@@ -128,6 +137,8 @@ impl Default for Rule {
             token: String::new(),
             priority: "high".into(),
             role_id: String::new(),
+            header_name: String::new(),
+            header_value: String::new(),
         }
     }
 }
@@ -153,6 +164,17 @@ impl Rule {
             // Only Discord uses it; a leftover ID on another service is left alone.
             role: if kind == Kind::Discord {
                 self.role_id.trim().to_string()
+            } else {
+                String::new()
+            },
+            // Only the JSON webhook uses these, like the role above.
+            header_name: if kind == Kind::Json {
+                self.header_name.trim().to_string()
+            } else {
+                String::new()
+            },
+            header_value: if kind == Kind::Json {
+                self.header_value.trim().to_string()
             } else {
                 String::new()
             },
@@ -312,6 +334,8 @@ impl Plugin for Alerts {
                 rule: rule.name.clone(),
                 system: call.short_name.clone(),
                 talkgroup: call.talkgroup,
+                time: product.time as i64,
+                transmission_id: product.transmission_id.clone(),
             };
             if !self.sender.queue(rule.dest.clone(), alert) {
                 self.stats.dropped.fetch_add(1, Ordering::Relaxed);
@@ -358,6 +382,10 @@ impl Plugin for Alerts {
                 rule: rule.name.clone(),
                 system: String::new(),
                 talkgroup: 0,
+                time: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64),
+                transmission_id: String::new(),
             };
             match send::send(&dest, &alert) {
                 Ok(()) => reply.ok(format!(

@@ -24,6 +24,7 @@ Open the plugin's settings and add a rule:
 - **Send to.** ntfy, Discord, Slack or other webhook.
 - **Address.** For ntfy, the full topic address, such as `https://ntfy.sh/your-long-random-topic`. For the others, the webhook address. Typed into the settings page only. Anyone with an ntfy topic name can read it, so use a long random one.
 - **Discord role to ping** (Discord only, optional). The ID of a role to ping on each alert, such as your fire-page role. See below.
+- **Webhook header name and value** (Other webhook only, optional). A header to send with each alert, for a webhook that needs a key, such as `X-Api-Key` and the key, or `Authorization` and `Bearer ` and a token. Set both or neither. The name is letters, digits and dashes only.
 - **Send test alert** sends one message so you can see it arrive.
 
 You can add several rules, each with its own words, talkgroups and destination. For example, fire words from the fire talkgroups to one phone, and medical words from the EMS talkgroups to another.
@@ -58,4 +59,4 @@ Alerts that can't be sent are not retried after the plugin's own two retries, an
 
 ## Privacy
 
-The address and token are secrets in the settings. They go to `curl` on its input, not on its command line, so they do not show in the process list, and they are not written to the log. The log shows only the server name.
+The address, token and webhook header value are secrets in the settings. They go to `curl` on its input, not on its command line, so they do not show in the process list, and they are not written to the log. The log shows only the server name.

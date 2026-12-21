@@ -27,12 +27,23 @@ pub struct Dest {
     pub priority: String,
     /// Discord: the ID of a role to ping, digits only. Empty for no ping. Ignored by the others.
     pub role: String,
+    /// Webhook (JSON): a header to send with each alert, such as `X-Api-Key`. Empty for none.
+    /// Ignored by the others.
+    pub header_name: String,
+    /// Its value, such as an API key: a secret, like the address.
+    pub header_value: String,
 }
 
 /// A Discord role ID is a number (up to 20 digits). Nothing else may get into the message,
 /// so a typo can't turn into `@everyone` or break the JSON.
 pub fn valid_role_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A header name: letters, digits and dashes only, so it can't end the line or add another
+/// header.
+pub fn valid_header_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 impl Dest {
@@ -45,6 +56,17 @@ impl Dest {
                     .to_string(),
             );
         }
+        if self.kind == Kind::Json {
+            if !self.header_name.is_empty() && !valid_header_name(&self.header_name) {
+                return Err(
+                    "the header name must be letters, digits and dashes only, such as X-Api-Key"
+                        .to_string(),
+                );
+            }
+            if self.header_name.is_empty() != self.header_value.is_empty() {
+                return Err("set both the header name and its value, or neither".to_string());
+            }
+        }
         Ok(())
     }
 }
@@ -56,6 +78,10 @@ pub struct Alert {
     pub rule: String,
     pub system: String,
     pub talkgroup: u32,
+    /// Unix seconds: when the transcript was made.
+    pub time: i64,
+    /// The call's id on this recorder (unique per call). Empty for a test alert.
+    pub transmission_id: String,
 }
 
 /// Escape for a JSON string (the part between the quotes).
@@ -194,13 +220,22 @@ pub fn curl_config(d: &Dest, a: &Alert) -> String {
         }
         Kind::Json => {
             c.push_str("header = \"Content-Type: application/json\"\n");
+            if valid_header_name(&d.header_name) {
+                c.push_str(&format!(
+                    "header = \"{}: {}\"\n",
+                    d.header_name,
+                    cfg_quote(&header_safe(&d.header_value))
+                ));
+            }
             let j = format!(
-                "{{\"title\":\"{}\",\"message\":\"{}\",\"rule\":\"{}\",\"system\":\"{}\",\"talkgroup\":{}}}",
+                "{{\"title\":\"{}\",\"message\":\"{}\",\"rule\":\"{}\",\"system\":\"{}\",\"talkgroup\":{},\"time\":{},\"transmission_id\":\"{}\"}}",
                 json_escape(&a.title),
                 json_escape(&cut(&a.body, 3000)),
                 json_escape(&a.rule),
                 json_escape(&a.system),
-                a.talkgroup
+                a.talkgroup,
+                a.time,
+                json_escape(&a.transmission_id)
             );
             c.push_str(&format!("data-binary = \"{}\"\n", cfg_quote(&j)));
         }
@@ -339,6 +374,8 @@ mod tests {
             rule: "Medical".into(),
             system: "pubdtrs".into(),
             talkgroup: 4364,
+            time: 1_766_300_000,
+            transmission_id: "4364-1766299990".into(),
         }
     }
 
@@ -349,7 +386,16 @@ mod tests {
             token: String::new(),
             priority: String::new(),
             role: String::new(),
+            header_name: String::new(),
+            header_value: String::new(),
         }
+    }
+
+    fn json_with_header(url: &str, name: &str, value: &str) -> Dest {
+        let mut d = dest(Kind::Json, url);
+        d.header_name = name.into();
+        d.header_value = value.into();
+        d
     }
 
     const ROLE: &str = "123456789012345678";
@@ -405,7 +451,10 @@ mod tests {
             "{s}"
         );
         let j = curl_config(&dest(Kind::Json, "https://example.test/hook"), &alert());
-        assert!(j.contains("\\\"talkgroup\\\":4364}"), "{j}");
+        assert!(
+            j.contains("\\\"talkgroup\\\":4364,\\\"time\\\":1766300000,\\\"transmission_id\\\":\\\"4364-1766299990\\\"}"),
+            "{j}"
+        );
         assert!(j.contains("\\\"rule\\\":\\\"Medical\\\""), "{j}");
     }
 
@@ -504,6 +553,80 @@ mod tests {
         let (long, _) = discord_message(&discord_with_role("https://d.test/h", ROLE), &a);
         assert!(long.starts_with("<@&123456789012345678> "), "{long}");
         assert!(long.chars().count() <= 1900);
+    }
+
+    #[test]
+    fn webhook_header_is_sent() {
+        let c = curl_config(
+            &json_with_header("https://x.test/h", "X-Api-Key", "k_123"),
+            &alert(),
+        );
+        assert!(c.contains("header = \"X-Api-Key: k_123\"\n"), "{c}");
+        assert!(
+            c.contains("header = \"Content-Type: application/json\"\n"),
+            "{c}"
+        );
+        let none = curl_config(&dest(Kind::Json, "https://x.test/h"), &alert());
+        assert_eq!(none.matches("header = ").count(), 1, "{none}");
+    }
+
+    #[test]
+    fn header_is_only_used_for_the_json_webhook() {
+        for kind in [Kind::Ntfy, Kind::Discord, Kind::Slack] {
+            let mut d = dest(kind, "https://x.test/h");
+            d.header_name = "X-Api-Key".into();
+            d.header_value = "k_123".into();
+            let c = curl_config(&d, &alert());
+            assert!(!c.contains("X-Api-Key") && !c.contains("k_123"), "{c}");
+            // Even a bad name is not an error for them: the setting is not used.
+            d.header_name = "bad name:".into();
+            assert!(d.check().is_ok());
+        }
+    }
+
+    #[test]
+    fn header_name_must_be_letters_digits_and_dashes() {
+        assert!(valid_header_name("X-Api-Key"));
+        assert!(valid_header_name("Authorization"));
+        for bad in [
+            "",
+            "X-Api-Key:",
+            "X Api Key",
+            "X-Api-Key\r\nX-Evil",
+            "X_Api_Key",
+            "Ключ",
+            &"x".repeat(65),
+        ] {
+            assert!(!valid_header_name(bad), "{bad:?}");
+        }
+        let d = json_with_header("https://x.test/h", "X-Api-Key: evil", "k");
+        let e = d.check().unwrap_err();
+        assert!(e.contains("letters, digits and dashes"), "{e}");
+        // send() stops before running curl, and the bad name never reaches its config.
+        assert!(send(&d, &alert()).is_err());
+        assert!(!curl_config(&d, &alert()).contains("evil"));
+    }
+
+    #[test]
+    fn header_needs_both_a_name_and_a_value() {
+        for (name, value) in [("X-Api-Key", ""), ("", "k_123")] {
+            let e = json_with_header("https://x.test/h", name, value)
+                .check()
+                .unwrap_err();
+            assert!(e.contains("both"), "{e}");
+        }
+        assert!(json_with_header("https://x.test/h", "", "").check().is_ok());
+    }
+
+    #[test]
+    fn header_value_cannot_add_another_header() {
+        let d = json_with_header("https://x.test/h", "X-Api-Key", "k\r\nX-Evil: 1\"");
+        let c = curl_config(&d, &alert());
+        assert!(!c.lines().any(|l| l.starts_with("X-Evil")), "{c}");
+        assert!(
+            c.contains("header = \"X-Api-Key: k  X-Evil: 1\\\"\"\n"),
+            "{c}"
+        );
     }
 
     #[test]
@@ -609,6 +732,26 @@ mod tests {
         assert!(
             req.ends_with(
                 "\"allowed_mentions\":{\"parse\":[],\"roles\":[\"123456789012345678\"]}}"
+            ),
+            "{req}"
+        );
+    }
+
+    #[test]
+    fn webhook_header_really_posts_through_curl() {
+        std::env::set_var("NO_PROXY", "*");
+        std::env::set_var("no_proxy", "*");
+        if check_curl().is_err() {
+            return;
+        }
+        let (url, h) = fake_server("200 OK");
+        send(&json_with_header(&url, "X-Api-Key", "k_secret"), &alert()).unwrap();
+        let req = h.join().unwrap();
+        assert!(req.contains("\r\nX-Api-Key: k_secret\r\n"), "{req}");
+        assert!(req.contains("Content-Type: application/json"), "{req}");
+        assert!(
+            req.ends_with(
+                "\"talkgroup\":4364,\"time\":1766300000,\"transmission_id\":\"4364-1766299990\"}"
             ),
             "{req}"
         );
