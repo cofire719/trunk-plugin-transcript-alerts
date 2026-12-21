@@ -1,7 +1,7 @@
 [package]
 # The package name is the plugin's id and the binary's name.
 name = "transcript-alerts"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Sends a push message (ntfy, Discord, Slack or a webhook) when chosen words are said in a transcript."
 repository = "https://github.com/cofire719/trunk-plugin-transcript-alerts"

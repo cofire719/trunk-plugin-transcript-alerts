@@ -109,6 +109,10 @@ struct Rule {
     ///
     /// min, low, default, high or urgent. High makes the phone sound.
     priority: String,
+    /// Discord role to ping
+    ///
+    /// Only for Discord. The role's ID, numbers only, to ping on each alert; leave empty for no ping. In Discord: turn on Developer Mode (User Settings, Advanced), then Server Settings, Roles, right-click the role, Copy Role ID. Only that role is pinged, never @everyone or @here.
+    role_id: String,
 }
 
 impl Default for Rule {
@@ -123,6 +127,7 @@ impl Default for Rule {
             url: String::new(),
             token: String::new(),
             priority: "high".into(),
+            role_id: String::new(),
         }
     }
 }
@@ -139,12 +144,21 @@ impl Rule {
                 self.name
             ));
         }
-        Ok(Dest {
-            kind: self.service.kind(),
+        let kind = self.service.kind();
+        let dest = Dest {
+            kind,
             url,
             token: self.token.trim().to_string(),
             priority: self.priority.trim().to_string(),
-        })
+            // Only Discord uses it; a leftover ID on another service is left alone.
+            role: if kind == Kind::Discord {
+                self.role_id.trim().to_string()
+            } else {
+                String::new()
+            },
+        };
+        dest.check().map_err(|e| format!("{}: {e}", self.name))?;
+        Ok(dest)
     }
 }
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.0]
+
+- A Discord rule can ping a role: set **Discord role to ping** to the role's ID (numbers only). The message starts with the role mention, and only that role is pinged, never @everyone or @here. The ping counts toward Discord's 2,000-character limit, so the text is cut a little earlier.
+- A role ID that is not just digits is refused, with a message, when the plugin starts and by **Send test alert**.
+- ntfy, Slack and webhook rules are unchanged, and a Discord rule with no role sends exactly what it did before.
+
 ## [0.1.0]
 
 - First version: alert rules over transcripts, with words, ignore words and talkgroups, sent to ntfy, Discord, Slack or a JSON webhook through curl.

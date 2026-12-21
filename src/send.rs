@@ -25,6 +25,28 @@ pub struct Dest {
     pub token: String,
     /// ntfy: min, low, default, high or urgent.
     pub priority: String,
+    /// Discord: the ID of a role to ping, digits only. Empty for no ping. Ignored by the others.
+    pub role: String,
+}
+
+/// A Discord role ID is a number (up to 20 digits). Nothing else may get into the message,
+/// so a typo can't turn into `@everyone` or break the JSON.
+pub fn valid_role_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl Dest {
+    /// Settings that can be wrong before anything is sent.
+    pub fn check(&self) -> Result<(), String> {
+        if self.kind == Kind::Discord && !self.role.is_empty() && !valid_role_id(&self.role) {
+            return Err(
+                "the role ID must be numbers only (in Discord: Server Settings, \
+                 Roles, right-click the role, Copy Role ID)"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +117,29 @@ fn cut(s: &str, max: usize) -> String {
     }
 }
 
+/// A Discord message: its text (at most 1900 characters, a role ping included) and the
+/// `allowed_mentions` part of the JSON, which is empty when no role is pinged.
+///
+/// With a role, `allowed_mentions` names exactly that role and `parse` is empty, so nothing in
+/// the transcript text, `@everyone` and `@here` included, can ping anyone else.
+fn discord_message(d: &Dest, a: &Alert) -> (String, String) {
+    let ping = if valid_role_id(&d.role) {
+        format!("<@&{}> ", d.role)
+    } else {
+        String::new()
+    };
+    let text = format!("{ping}**{}**\n{}", a.title, cut(&a.body, 1500));
+    let mentions = if ping.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ",\"allowed_mentions\":{{\"parse\":[],\"roles\":[\"{}\"]}}",
+            json_escape(&d.role)
+        )
+    };
+    (cut(&text, 1900), mentions)
+}
+
 /// What goes to curl on standard input: its config file (`curl -K -`).
 pub fn curl_config(d: &Dest, a: &Alert) -> String {
     let mut c = String::new();
@@ -130,12 +175,12 @@ pub fn curl_config(d: &Dest, a: &Alert) -> String {
         }
         Kind::Discord => {
             c.push_str("header = \"Content-Type: application/json\"\n");
-            let text = format!("**{}**\n{}", a.title, cut(&a.body, 1500));
+            let (text, mentions) = discord_message(d, a);
             c.push_str(&format!(
                 "data-binary = \"{}\"\n",
                 cfg_quote(&format!(
-                    "{{\"content\":\"{}\"}}",
-                    json_escape(&cut(&text, 1900))
+                    "{{\"content\":\"{}\"{mentions}}}",
+                    json_escape(&text)
                 ))
             ));
         }
@@ -189,6 +234,7 @@ pub fn check_curl() -> Result<(), String> {
 
 /// Send one alert. Blocks until curl is done (at most about 45 s with its retries).
 pub fn send(d: &Dest, a: &Alert) -> Result<(), String> {
+    d.check()?;
     let mut child = Command::new("curl")
         .args(CURL_ARGS)
         .stdin(Stdio::piped())
@@ -302,7 +348,16 @@ mod tests {
             url: url.into(),
             token: String::new(),
             priority: String::new(),
+            role: String::new(),
         }
+    }
+
+    const ROLE: &str = "123456789012345678";
+
+    fn discord_with_role(url: &str, role: &str) -> Dest {
+        let mut d = dest(Kind::Discord, url);
+        d.role = role.into();
+        d
     }
 
     #[test]
@@ -352,6 +407,103 @@ mod tests {
         let j = curl_config(&dest(Kind::Json, "https://example.test/hook"), &alert());
         assert!(j.contains("\\\"talkgroup\\\":4364}"), "{j}");
         assert!(j.contains("\\\"rule\\\":\\\"Medical\\\""), "{j}");
+    }
+
+    #[test]
+    fn discord_without_a_role_is_unchanged() {
+        let c = curl_config(&dest(Kind::Discord, "https://d.test/h"), &alert());
+        assert!(!c.contains("<@&"), "{c}");
+        assert!(!c.contains("allowed_mentions"), "{c}");
+        assert!(
+            c.contains("{\\\"content\\\":\\\"**Pueblo West FD Disp (4364)**\\\\n"),
+            "{c}"
+        );
+    }
+
+    #[test]
+    fn discord_role_is_pinged_and_only_that_role() {
+        let c = curl_config(&discord_with_role("https://d.test/h", ROLE), &alert());
+        assert!(
+            c.contains(
+                "{\\\"content\\\":\\\"<@&123456789012345678> **Pueblo West FD Disp (4364)**\\\\n"
+            ),
+            "{c}"
+        );
+        assert!(
+            c.contains(
+                "\\\"allowed_mentions\\\":{\\\"parse\\\":[],\\\"roles\\\":[\\\"123456789012345678\\\"]}}"
+            ),
+            "{c}"
+        );
+        assert!(!c.contains("@everyone") && !c.contains("@here"), "{c}");
+    }
+
+    #[test]
+    fn role_is_only_used_for_discord() {
+        for kind in [Kind::Ntfy, Kind::Slack, Kind::Json] {
+            let mut d = dest(kind, "https://x.test/h");
+            d.role = ROLE.into();
+            let c = curl_config(&d, &alert());
+            assert!(!c.contains("<@&") && !c.contains("allowed_mentions"), "{c}");
+            // Even a bad ID is not an error for them: the setting is not used.
+            d.role = "everyone".into();
+            assert!(d.check().is_ok());
+        }
+    }
+
+    #[test]
+    fn role_id_must_be_digits_only() {
+        assert!(valid_role_id("123456789012345678"));
+        assert!(valid_role_id("1"));
+        for bad in [
+            "",
+            " ",
+            "12a",
+            "everyone",
+            "@everyone",
+            "<@&123456789012345678>",
+            "123 456",
+            " 123",
+            "123\n",
+            "12\"3",
+            "１２３",
+            "123456789012345678901",
+        ] {
+            assert!(!valid_role_id(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_bad_role_is_rejected_and_never_reaches_the_message() {
+        let d = discord_with_role("https://d.test/h", "everyone");
+        let e = d.check().unwrap_err();
+        assert!(e.contains("numbers only"), "{e}");
+        assert!(!e.contains("everyone"), "the value is not repeated: {e}");
+        // send() stops before running curl.
+        let e = send(&d, &alert()).unwrap_err();
+        assert!(e.contains("numbers only"), "{e}");
+        // And even if it got as far as the JSON, it would not be in it.
+        let c = curl_config(&d, &alert());
+        assert!(!c.contains("<@&") && !c.contains("allowed_mentions"), "{c}");
+        assert!(!c.contains("everyone"), "{c}");
+        // Empty means no ping, and is fine.
+        assert!(discord_with_role("https://d.test/h", "").check().is_ok());
+    }
+
+    #[test]
+    fn the_ping_counts_toward_the_1900_character_cut() {
+        let mut a = alert();
+        a.body = "x".repeat(10_000);
+        let (with, _) = discord_message(&discord_with_role("https://d.test/h", ROLE), &a);
+        let (without, _) = discord_message(&dest(Kind::Discord, "https://d.test/h"), &a);
+        assert!(with.starts_with("<@&123456789012345678> **"), "{with}");
+        assert!(with.chars().count() <= 1900, "{}", with.chars().count());
+        assert!(without.chars().count() <= 1900);
+        // The ping is not cut off, whatever the length of the text after it.
+        a.title = "t".repeat(5_000);
+        let (long, _) = discord_message(&discord_with_role("https://d.test/h", ROLE), &a);
+        assert!(long.starts_with("<@&123456789012345678> "), "{long}");
+        assert!(long.chars().count() <= 1900);
     }
 
     #[test]
@@ -437,6 +589,29 @@ mod tests {
         assert!(req.contains("Authorization: Bearer tk_secret"), "{req}");
         assert!(req.ends_with("matched: chest pain"), "{req}");
         assert!(req.contains("\"chest pain\""), "{req}");
+    }
+
+    #[test]
+    fn discord_role_ping_really_posts_through_curl() {
+        std::env::set_var("NO_PROXY", "*");
+        std::env::set_var("no_proxy", "*");
+        if check_curl().is_err() {
+            return;
+        }
+        let (url, h) = fake_server("204 No Content");
+        send(&discord_with_role(&url, ROLE), &alert()).unwrap();
+        let req = h.join().unwrap();
+        assert!(req.contains("Content-Type: application/json"), "{req}");
+        assert!(
+            req.contains("{\"content\":\"<@&123456789012345678> **Pueblo West FD Disp (4364)**\\n"),
+            "{req}"
+        );
+        assert!(
+            req.ends_with(
+                "\"allowed_mentions\":{\"parse\":[],\"roles\":[\"123456789012345678\"]}}"
+            ),
+            "{req}"
+        );
     }
 
     #[test]
